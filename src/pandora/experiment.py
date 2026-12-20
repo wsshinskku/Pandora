@@ -1,4 +1,4 @@
-"""End-to-end local experiment runner with paired exogenous traces and isolated test episodes."""
+"""Paired closed-loop evaluation with separate behavior, calibration and test episodes."""
 
 import copy
 import csv
@@ -7,33 +7,49 @@ import importlib.metadata
 import json
 import platform
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
 
-from .baselines import BaselineController
+from .actions import ActionSpace
+from .baselines import BASELINES, BaselineController
 from .calibration import RiskCalibrator
-from .contracts import fallback_contract
-from .controller import PandoraController
+from .contracts import fallback_envelope
 from .data import Episode, partition_episodes
-from .learning import ImpactModel, LocalLearner, federated_average
-from .metrics import bootstrap_mean, episode_metrics, paired_difference, prediction_metrics
+from .integration import build_site_controller, save_checkpoint
+from .learning import ImpactModel, LocalLearner, federated_average, fit_pooled_round
+from .metrics import (
+    block_changes,
+    dispatch_diagnostics,
+    prediction_metrics,
+    repetition_metrics,
+    summarize_repetitions,
+)
+from .resource_policies import RESOURCE_METHODS, fit_resource_policies
 from .simulator import AnalyticalRAN
-from .synthesis import ContractSynthesizer
 from .xapps import ReferenceXApps
 
-METHODS = (
-    "independent",
-    "static",
-    "adaptive",
-    "scheduler-reference",
-    "qos-reference",
+GATED = (
     "pandora",
+    "go-hp",
+    "per-slot-repair",
+    "risk-targeted",
+    "random-selection",
     "pandora-no-personalization",
     "pandora-no-fl",
+    "pandora-pooled",
     "pandora-no-calibration",
+    "pandora-no-margin",
     "pandora-box-only",
+    "pandora-no-cell",
+    "pandora-no-slice",
+    "pandora-no-slice-cell",
+    "pandora-static",
+    "pandora-fallback",
 )
+METHODS = (*sorted(BASELINES), *sorted(RESOURCE_METHODS), *GATED)
+KPI_FIELDS = ("throughput_mbps", "delay_ms", "loss_ratio", "violation_ratio", "fairness")
 
 
 def write_json(path, value):
@@ -43,23 +59,34 @@ def write_json(path, value):
 
 
 def collect_episode(config, seed, site, episode_id, split):
-    environment = AnalyticalRAN(config.simulation, seed, site, episode_id)
-    apps = ReferenceXApps(environment.space, config.simulation)
+    """The same behavior mixture is used on disjoint episodes for every learning scope."""
+    sim = copy.deepcopy(config.simulation)
+    if split != "test":
+        # Load and mobility sweeps change only the held-out environment.
+        sim.load, sim.speed_kmh = 1.0, 3.0
+    env = AnalyticalRAN(sim, seed, site, episode_id)
+    space = env.space
+    apps = ReferenceXApps(space, sim)
     rng = np.random.default_rng(np.random.SeedSequence([seed, site, episode_id, 923]))
     observations, proposals, applied, kpis = [], [], [], []
-    for _ in range(config.simulation.slots):
-        telemetry = environment.observe()
+    action = space.neutral()
+    for _ in range(sim.slots):
+        telemetry = env.observe()
         proposal = apps.propose(telemetry)
-        # Exploration is used only for the pre-collected train/calibration episodes.
-        # It is deliberately not optimized using the outcomes of held-out episodes.
-        if rng.random() < 0.15:
-            action = environment.space.sample(rng, 1)[0]
+        p = rng.random()
+        if p < 0.6:
+            action = space.normalize(proposal)
+        elif p < 0.8:
+            action = space.neutral()
         else:
-            action = environment.space.normalize(proposal + rng.normal(0, 0.015, proposal.shape))
-        observations.append(telemetry.vector(config.simulation.buffer_mbit))
+            direction = space.tangent(rng.normal(size=space.dim))
+            action = space.normalize(
+                action + 0.1 * direction / max(np.linalg.norm(direction), 1e-12)
+            )
+        observations.append(telemetry.vector(sim.buffer_mbit))
         proposals.append(proposal)
         applied.append(action)
-        kpis.append(environment.step(action))
+        kpis.append(env.step(action))
     return Episode(
         episode_id,
         split,
@@ -97,29 +124,35 @@ def train_models(config, datasets, seed):
     lengths = [len(a["kpis"]) for a in train]
     if len(set(lengths)) != 1:
         raise ValueError("This synchronous runner requires equal training horizons at all sites")
+    space = ActionSpace(config.simulation.users, config.simulation.cells)
     logs = []
     calibrators = []
     for round_id, start in enumerate(range(0, lengths[0], config.learning.fl_period)):
-        updates, losses = [], []
-        for learner, arrays in zip(learners, train):
-            end = start + config.learning.fl_period
-            chunk = Episode(round_id, "train", **{k: v[start:end] for k, v in arrays.items()})
-            update, loss = learner.fit([chunk])
-            updates.append(update)
-            losses.append(loss)
+        end = start + config.learning.fl_period
+        prefixes = [
+            [Episode(round_id, "train", **{name: x[:end] for name, x in arrays.items()})]
+            for arrays in train
+        ]
+        if config.learning.pooled:
+            results = fit_pooled_round(learners, prefixes)
+        else:
+            results = [learner.fit(prefix) for learner, prefix in zip(learners, prefixes)]
+        updates, losses = zip(*results)
         if config.learning.federate:
             shared = federated_average(updates)
             for model in models:
                 model.load_shared(shared)
         calibrators = [
-            RiskCalibrator(config.contract, config.learning.calibrate).fit(m, c)
+            RiskCalibrator(config.contract, config.learning.calibrate).fit(m, c, space=space)
             for m, c in zip(models, calibration)
         ]
         logs.append(
             {
                 "round": round_id + 1,
+                "fit_seed": seed,
+                "support_thresholds": [c.threshold for c in calibrators],
                 "samples": [u.samples for u in updates],
-                "loss": losses,
+                "loss": list(losses),
                 "margins": [c.margin for c in calibrators],
                 "upload_bytes": [
                     sum(t.numel() * t.element_size() for t in u.shared.values())
@@ -129,7 +162,7 @@ def train_models(config, datasets, seed):
                 ],
             }
         )
-    return models, calibrators, logs
+    return [m.eval() for m in models], calibrators, logs
 
 
 def method_config(config, method):
@@ -138,135 +171,292 @@ def method_config(config, method):
         "pandora-no-personalization": "personalize",
         "pandora-no-fl": "federate",
         "pandora-no-calibration": "calibrate",
+        "pandora-no-margin": "calibrate",
         "pandora-box-only": "coupling",
     }
     if method in changes:
         setattr(c.learning, changes[method], False)
+    if method == "pandora-no-fl":
+        c.learning.pooled = False
+    if method == "pandora-pooled":
+        c.learning.pooled, c.learning.federate = True, False
     return c
 
 
-def build_controller(config, model, calibrator, calibration, environment, seed):
-    space = environment.space
-    H, limits = space.coupling_template(environment.slices)
-    if not config.learning.coupling:
-        H, limits = np.empty((0, space.dim)), np.empty(0)
-    fallback = fallback_contract(space, calibration.executed, H, limits)
-    synthesizer = ContractSynthesizer(
-        space, config.contract, model, calibrator, H, limits, fallback, seed
+def _ungated(action, proposal, space, config, method, start):
+    weights = space.weights(config.weights)
+    delta = action - proposal
+    distance = float(np.sqrt(np.dot(weights, delta**2)))
+    changed = bool(np.max(np.abs(delta)) > config.solver_tolerance)
+    return dict(
+        intervention=changed,
+        fallback=False,
+        projection_distance=distance,
+        normalized_distance=float(distance / np.sqrt(weights.sum())),
+        supported=None,
+        adjusted_risk=None,
+        reason=method,
+        path="corrected" if changed else "unchanged",
+        refresh_ms=0.0,
+        dispatch_ms=(perf_counter() - start) * 1e3,
+        deadline_missed=None,
     )
-    return PandoraController(synthesizer)
 
 
-def evaluate_site(config, method, seed, site, calibration, model=None, calibrator=None):
-    episode_id = config.simulation.train_episodes + 1
-    env = AnalyticalRAN(config.simulation, seed, site, episode_id)
-    apps = ReferenceXApps(env.space, config.simulation)
-    if method.startswith("pandora"):
-        controller = build_controller(
-            config, model, calibrator, calibration, env, seed * 1000 + site + 17
+def evaluate_site(
+    config,
+    method,
+    seed,
+    site,
+    calibration,
+    model=None,
+    calibrator=None,
+    *,
+    repetition=0,
+    dispatch_seed=None,
+    resource_policy=None,
+):
+    sim, c = config.simulation, config.envelope
+    episode_id = sim.train_episodes + 1
+    env = AnalyticalRAN(sim, seed, site, episode_id)
+    apps = ReferenceXApps(env.space, sim)
+    if method in GATED:
+        controller = build_site_controller(
+            config,
+            model,
+            calibrator,
+            calibration,
+            env.space,
+            env.slices,
+            method,
+            seed * 1000 + site + 17 if dispatch_seed is None else dispatch_seed,
         )
-    else:
-        H, limits = env.space.coupling_template(env.slices)
-        fallback = fallback_contract(env.space, calibration.executed, H, limits)
-        controller = BaselineController(method, env.space, config.contract, fallback)
-    obs, proposals, actions, outcomes, rows, syntheses = [], [], [], [], [], []
-    for slot in range(config.simulation.slots):
+    elif method in BASELINES:
+        fallback = fallback_envelope(env.space, *env.space.coupling_template(env.slices))
+        controller = BaselineController(
+            method, env.space, c, fallback, simulation=sim, calibration=calibration
+        )
+    elif resource_policy is None:
+        raise ValueError("Missing fitted resource policy")
+    obs, proposals, projections, actions, outcomes, rows, syntheses = [], [], [], [], [], [], []
+    for slot in range(sim.slots):
         telemetry = env.observe()
-        observation = telemetry.vector(config.simulation.buffer_mbit)
+        observation = telemetry.vector(sim.buffer_mbit)
         proposal = apps.propose(telemetry)
-        if method.startswith("pandora"):
-            decision = controller.decide(observation, proposal, slot)
-            action = decision.action
-            _, risk = model.predict(np.r_[observation, proposal][None])
-            info = {
-                "intervention": decision.intervention,
-                "fallback": decision.fallback,
-                "projection_distance": decision.distance,
-                "normalized_distance": decision.normalized_distance,
-                "supported": decision.supported,
-                "proposal_risk": float(risk[0]),
-                "reason": decision.reason,
-            }
-            if decision.synthesis:
-                syntheses.append(decision.synthesis)
-        else:
-            action = controller.decide(proposal, slot, telemetry)
-            distance = float(
-                np.sqrt(
-                    np.dot(env.space.weights(config.contract.weights), (action - proposal) ** 2)
-                )
+        if method in GATED:
+            d = controller.decide(observation, proposal, slot)
+            action, projected = d.action, d.projected
+            info = dict(
+                intervention=d.intervention,
+                fallback=d.fallback,
+                projection_distance=d.distance,
+                normalized_distance=d.normalized_distance,
+                supported=d.supported,
+                adjusted_risk=d.adjusted_risk,
+                reason=d.reason,
+                path=d.path,
+                refresh_ms=d.refresh_ms,
+                dispatch_ms=d.dispatch_ms,
+                deadline_missed=d.deadline_missed,
             )
-            info = {
-                "intervention": distance > config.contract.solver_tolerance,
-                "fallback": False,
-                "projection_distance": distance,
-                "normalized_distance": distance
-                / np.sqrt(env.space.weights(config.contract.weights).sum()),
-                "supported": None,
-                "proposal_risk": None,
-                "reason": method,
-            }
+            if d.synthesis is not None:
+                syntheses.append({"slot": slot, "scored": slot >= sim.warmup, **d.synthesis})
+        else:
+            start = perf_counter()
+            action = (
+                resource_policy(observation, proposal)
+                if resource_policy is not None
+                else controller.decide(proposal, slot, telemetry)
+            )
+            projected = action
+            info = _ungated(action, proposal, env.space, c, method, start)
         y = env.step(action)
-        if not method.startswith("pandora"):
+        if method in BASELINES:
             controller.feedback(action, y)
         obs.append(observation)
         proposals.append(proposal)
+        projections.append(projected)
         actions.append(action)
         outcomes.append(y)
-        rows.append(
-            {
-                "seed": seed,
-                "site": site,
-                "slot": slot,
-                "method": method,
-                **dict(
-                    zip(
-                        [
-                            "throughput_mbps",
-                            "delay_ms",
-                            "loss_ratio",
-                            "violation_ratio",
-                            "fairness",
-                        ],
-                        y,
-                    )
-                ),
-                **info,
-            }
-        )
+        if slot >= sim.warmup:
+            rows.append(
+                {
+                    "repetition": repetition,
+                    "seed": seed,
+                    "site": site,
+                    "slot": slot,
+                    "method": method,
+                    **dict(zip(KPI_FIELDS, y)),
+                    "violation_ratio_excl_structural": float(
+                        np.mean(env.violations & ~env.structural)
+                    ),
+                    **info,
+                    **block_changes(env.space, proposal, projected, action, c.solver_tolerance),
+                }
+            )
     episode = Episode(
         episode_id,
         "test",
         np.array(obs),
         np.array(proposals),
-        np.array(actions),
+        np.array(projections),
         np.array(actions),
         np.array(outcomes),
     )
-    metrics = episode_metrics(episode.kpis, config.contract.epsilon)
-    for name in ("intervention", "fallback", "projection_distance", "normalized_distance"):
-        metrics[name] = float(np.mean([row[name] for row in rows]))
-    reliability = None
-    if model is not None:
-        predictions, probabilities = model.predict(episode.features)
-        reliability = prediction_metrics(
-            episode.kpis, predictions, probabilities, config.contract.epsilon
-        )
-        reliability.update(
-            {
-                "candidate_support_coverage": sum(s["supported"] for s in syntheses)
-                / max(1, sum(s["candidates"] for s in syntheses)),
-                "verification_failure_period_ratio": float(
-                    np.mean([s["verification_failures"] > 0 for s in syntheses])
-                ),
-                "calibration_margin": calibrator.margin,
-                "support_threshold": calibrator.threshold,
-            }
-        )
-    return episode, rows, metrics, reliability, syntheses
+    return episode, rows, env.offline_loss(), syntheses
 
 
-def run_experiment(config, output, methods=("independent", "adaptive", "pandora"), progress=print):
+def _collect(config, seed, folder, predict):
+    sim = config.simulation
+    datasets, heldout = [], []
+    for site in range(sim.sites):
+        local = folder / f"site-{site}"
+        episodes = []
+        for i in range(sim.train_episodes + 1):
+            split = "train" if i < sim.train_episodes else "calibration"
+            episode = collect_episode(config, seed, site, i, split)
+            episode.save(local / f"{split}-{i}.npz")
+            episodes.append(episode)
+        datasets.append(episodes)
+        if predict:
+            prediction = collect_episode(config, seed, site, sim.train_episodes + 2, "test")
+            prediction.save(local / "prediction.npz")
+            heldout.append(prediction)
+    return datasets, heldout
+
+
+def _predict(model, episode, warmup):
+    pred, risk = model.predict(episode.features[warmup:])
+    scale = model.kpi_scale.detach().cpu().numpy()
+    return episode.kpis[warmup:], pred, risk, np.broadcast_to(scale, pred.shape)
+
+
+def _prediction_report(records, epsilon):
+    result = {}
+    for site, chunks in records.items():
+        y, pred, risk, scale = (np.concatenate(parts) for parts in zip(*chunks))
+        result[site] = {
+            "records": len(y),
+            **prediction_metrics(y, pred, risk, epsilon, kpi_scale=scale),
+        }
+    return result
+
+
+def _screening_report(events):
+    """Separate candidate support from survival and from final verification."""
+    total = sum(e["candidates"] for e in events)
+    supported = sum(e["supported"] for e in events)
+    passed = sum(e["safe"] for e in events)
+    failed = [e for e in events if e["verification_failures"] > 0]
+    return {
+        "calls": len(events),
+        "candidates": total,
+        "supported": supported,
+        "safe": passed,
+        "candidate_support_coverage": supported / total if total else None,
+        "survival_ratio": passed / total if total else None,
+        "initial_verification_failures": len(failed),
+        "recovered_after_shrink": sum(not e["fallback"] for e in failed),
+        "fallback_calls": sum(e["fallback"] for e in events),
+    }
+
+
+def _run_repetition(config, root, rep, methods, writer, stream, progress):
+    # Keep the exogenous seeds and the behavior records fixed across repetitions.
+    rows = {m: [] for m in methods}
+    predictions = {m: {} for m in methods if m in GATED}
+    events = {method: [] for method in predictions}
+    packets = {
+        method: {size: {"sent": 0, "undelivered": 0} for size in ("256", "1200")}
+        for method in methods
+    }
+    sim = config.simulation
+    for seed in config.seeds:
+        fit_seed = (
+            seed if rep == 0 else int(np.random.SeedSequence([seed, rep]).generate_state(1)[0])
+        )
+        folder = root / f"seed-{seed}"
+        progress(f"rep={rep} seed={seed} collecting disjoint episodes")
+        datasets, heldout = _collect(config, seed, folder, bool(predictions))
+        cache = {}
+        for method in methods:
+            progress(f"rep={rep} seed={seed} method={method}")
+            current = method_config(config, method)
+            models, calibrators, policies = None, None, None
+            if method in GATED:
+                learning = current.learning
+                key = (learning.personalize, learning.federate, learning.pooled, learning.calibrate)
+                if key not in cache:
+                    cache[key] = train_models(current, datasets, fit_seed)
+                models, calibrators, logs = cache[key]
+                write_json(root / f"training-{seed}-{method}.json", logs)
+            elif method in RESOURCE_METHODS:
+                policies = fit_resource_policies(current, method, datasets, fit_seed)
+            for site, episodes in enumerate(datasets):
+                local = folder / f"site-{site}"
+                dispatch_seed = fit_seed * 1000 + site + 17
+                model = models[site] if models else None
+                calibrator = calibrators[site] if calibrators else None
+                if model is not None:
+                    save_checkpoint(
+                        local / f"{method}.pt",
+                        model,
+                        current,
+                        site,
+                        local / f"calibration-{sim.train_episodes}.npz",
+                        method,
+                        dispatch_seed,
+                    )
+                    predictions[method].setdefault(site, []).append(
+                        _predict(model, heldout[site], sim.warmup)
+                    )
+                episode, scored, loss, syntheses = evaluate_site(
+                    current,
+                    method,
+                    seed,
+                    site,
+                    episodes[-1],
+                    model,
+                    calibrator,
+                    repetition=rep,
+                    dispatch_seed=dispatch_seed,
+                    resource_policy=policies[site] if policies else None,
+                )
+                episode.save(local / f"test-{method}.npz")
+                write_json(local / f"loss-{method}.json", loss)
+                for size, counts in loss.items():
+                    for name, count in counts.items():
+                        packets[method][size][name] += count
+                if model is not None:
+                    events[method].extend(e for e in syntheses if e["scored"])
+                    write_json(local / f"envelopes-{method}.json", syntheses)
+                if writer is None:
+                    writer = csv.DictWriter(stream, fieldnames=list(scored[0]))
+                    writer.writeheader()
+                writer.writerows(scored)
+                rows[method].extend(scored)
+    metrics, diagnostics = {}, {}
+    for method, scored in rows.items():
+        c = config.envelope
+        metrics[method] = repetition_metrics(scored, c.epsilon)
+        diagnostics[method] = dispatch_diagnostics(scored, c.epsilon, c.kappa)
+        diagnostics[method]["offline_packets"] = packets[method]
+        sent = sum(item["sent"] for item in packets[method].values())
+        if sent:
+            missed = sum(item["undelivered"] for item in packets[method].values())
+            metrics[method]["offline_loss_ratio"] = missed / sent
+        diagnostics[method]["sites"] = {
+            site: repetition_metrics([r for r in scored if r["site"] == site], c.epsilon)
+            for site in range(sim.sites)
+        }
+        if method in predictions:
+            diagnostics[method]["screening"] = _screening_report(events[method])
+            diagnostics[method]["prediction"] = _prediction_report(predictions[method], c.epsilon)
+    write_json(root / "diagnostics.json", diagnostics)
+    return writer, metrics
+
+
+def run_experiment(config, output, methods=("independent", "go-hp", "pandora"), progress=print):
     config.validate()
     if not methods or len(set(methods)) != len(methods) or set(methods) - set(METHODS):
         raise ValueError(f"Choose unique methods from {METHODS}")
@@ -296,112 +486,34 @@ def run_experiment(config, output, methods=("independent", "adaptive", "pandora"
         "status": "running",
     }
     write_json(output / "manifest.json", manifest)
-    seed_metrics = {method: {} for method in methods}
-    all_reliability = {}
+    repetitions = {method: {} for method in methods}
     with (output / "telemetry.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = None
-        for seed in config.seeds:
-            progress(f"seed={seed}: collecting disjoint train/calibration episodes")
-            datasets = []
-            for site in range(config.simulation.sites):
-                local = output / f"seed-{seed}" / f"site-{site}"
-                episodes = []
-                for episode_id in range(config.simulation.train_episodes + 1):
-                    split = (
-                        "train" if episode_id < config.simulation.train_episodes else "calibration"
-                    )
-                    episode = collect_episode(config, seed, site, episode_id, split)
-                    episode.save(local / f"{split}-{episode_id}.npz")
-                    episodes.append(episode)
-                datasets.append(episodes)
-            training_cache = {}
-            for method in methods:
-                current = method_config(config, method)
-                models, calibrators = None, None
-                if method.startswith("pandora"):
-                    key = (
-                        current.learning.personalize,
-                        current.learning.federate,
-                        current.learning.calibrate,
-                    )
-                    if key not in training_cache:
-                        progress(f"seed={seed} method={method}: training federated impact models")
-                        training_cache[key] = train_models(current, datasets, seed)
-                    models, calibrators, logs = training_cache[key]
-                    write_json(output / f"training-{seed}-{method}.json", logs)
-                    for site, model in enumerate(models):
-                        torch.save(
-                            {
-                                "input_dim": model.input_dim,
-                                "state_dict": model.state_dict(),
-                                "config": current.to_dict(),
-                                "site": site,
-                            },
-                            output / f"seed-{seed}" / f"site-{site}" / f"{method}.pt",
-                        )
-                progress(f"seed={seed} method={method}: evaluating frozen models")
-                metrics = []
-                for site, episodes in enumerate(datasets):
-                    episode, rows, metric, reliability, syntheses = evaluate_site(
-                        current,
-                        method,
-                        seed,
-                        site,
-                        episodes[-1],
-                        models[site] if models else None,
-                        calibrators[site] if calibrators else None,
-                    )
-                    local = output / f"seed-{seed}" / f"site-{site}"
-                    episode.save(local / f"test-{method}.npz")
-                    write_json(local / f"contracts-{method}.json", syntheses)
-                    if writer is None:
-                        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-                        writer.writeheader()
-                    writer.writerows(rows)
-                    metrics.append(metric)
-                    all_reliability[f"{seed}/{site}/{method}"] = reliability
-                # Site-level episode statistics are averaged before bootstrapping seeds.
-                seed_metrics[method][seed] = {
-                    k: float(np.mean([m[k] for m in metrics])) for k in metrics[0]
-                }
-    rng = np.random.default_rng(741)
-    summary = {
-        method: {
-            k: bootstrap_mean([m[k] for m in values.values()], rng, config.bootstrap_samples)
-            for k in next(iter(values.values()))
-        }
-        for method, values in seed_metrics.items()
-    }
-    differences = {}
-    if "pandora" in methods:
-        for method in methods:
-            if method != "pandora":
-                differences[method] = {
-                    k: paired_difference(
-                        {s: m[k] for s, m in seed_metrics["pandora"].items()},
-                        {s: m[k] for s, m in seed_metrics[method].items()},
-                        rng,
-                        config.bootstrap_samples,
-                    )
-                    for k in summary[method]
-                }
+        for rep in range(config.repetitions):
+            root = output if config.repetitions == 1 else output / f"rep-{rep}"
+            writer, results = _run_repetition(config, root, rep, methods, writer, stream, progress)
+            for method, metrics in results.items():
+                repetitions[method][rep] = metrics
+            stream.flush()
+    summary, differences = summarize_repetitions(
+        repetitions, np.random.default_rng(741), config.bootstrap_samples
+    )
     write_json(
         output / "metrics.json",
         {
             "backend": AnalyticalRAN.backend_name,
             "summary": summary,
             "paired_difference_from_pandora": differences,
-            "seed_metrics": seed_metrics,
-            "reliability": all_reliability,
+            "repetition_metrics": repetitions,
         },
     )
     with (output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["method", "metric", "mean", "ci95_low", "ci95_high", "seeds"])
+        writer.writerow(["method", "metric", "mean", "ci95_low", "ci95_high", "repetitions"])
         for method, metrics in summary.items():
             for key, result in metrics.items():
                 ci = result["ci95"] or ["", ""]
-                writer.writerow([method, key, result["mean"], *ci, result["seeds"]])
+                writer.writerow([method, key, result["mean"], *ci, result["repetitions"]])
     manifest["status"] = "complete"
     write_json(output / "manifest.json", manifest)
     return summary

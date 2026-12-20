@@ -1,97 +1,31 @@
-# Manuscript-to-code map
+# TNSM manuscript to code
 
-Associated paper: *Pandora: Personalized Adaptive Network-Driven Open RAN Orchestration with Federated Contracts*. This document maps its equations to the official implementation.
+The implementation follows the operating-envelope formulation in Sections III–V. Paths in the table are relative to [src/pandora](../src/pandora/). The numerical settings below refer to [paper.yaml](../configs/paper.yaml).
 
-Source PDF SHA-256: `a3efb0b8cc657e125bf314784901657e29a394d2920534a14b4181ba084efb5a`.
-
-## Implemented equations
-
-| Manuscript | Code | Notes |
+| Manuscript | Implementation | What to inspect |
 |---|---|---|
-| (1), three time scales | `experiment.py`, `controller.py` | Zero-based code slots: synthesize at `t % K == 0`; training chunks of H transitions |
-| (2)–(5), observations and joint proposals | `simulator.Telemetry`, `xapps.ReferenceXApps`, `actions.ActionSpace` | Fixed feature order and per-UE priorities are implementation choices |
-| (6)–(10), contract and projection | `contracts.Contract` | Hard domain plus box and coupled inequalities; identity for feasible proposals |
-| (11)–(13), network semantics | `simulator.AnalyticalRAN` | QoS-dependent resource sharing and bounded queues |
-| (14)–(17), conceptual objective | `synthesis.py`, `learning.py` | Implements Algorithm 1's surrogate, not direct optimization of the entire objective |
-| (18)–(20), applied actions and transitions | `data.Episode`, `integration.JsonlSession` | Proposal, projection and actual execution are stored separately |
-| (21)–(24), action-impact learning | `learning.ImpactModel`, `LocalLearner` | Five normalized continuous outputs and risk BCE, plus private-adapter L2 penalty |
-| (25)–(27), support-aware evaluation | `calibration.RiskCalibrator` | Local standardization and leave-one-out nearest-neighbor distances |
-| (28)–(31), empirical risk screen | `RiskCalibrator.fit`, `upper_risk` | Quantile uses NumPy's `higher` order statistic; probabilities clipped to [0,1] |
-| (32)–(34), quantile contract fitting | `synthesis.ContractSynthesizer` | H fixed by the configured operator template; right-hand side is adapted |
-| (35), region shrinking | `Contract.shrink` | Convex interpolation toward a feasible screened anchor |
-| Algorithm 1 | `ContractSynthesizer.synthesize` | Candidate screen, minimum count, verification, shrink, fallback |
-| (36)–(39), runtime guard and distance | `controller.PandoraController` | Unsupported proposal uses fallback even if it geometrically fits the learned box |
-| (40), FedAvg | `learning.federated_average` | Shared tensors and sample counts only; local adapters never aggregated |
-| (41), xApp aggressiveness | `xapps.ReferenceXApps.propose` | Rescale about neutral, then restore the hard action domain |
-| (42), SLA exceedance probability | `metrics.episode_metrics` | Strict event `violation_ratio > epsilon` |
-| Section V/VI, statistics | `metrics.py`, `experiment.py` | Per-site episode metrics, site average per seed, paired seed bootstrap |
+| III-A/B, observations and commands | `simulator.Telemetry.vector`, `xapps.ReferenceXApps`, `actions.ActionSpace` | For 20 UEs and two cells, 265 observation features plus 20 demand weights, 40 steering shares and three slice priorities give 328 predictor inputs. Both xApp families use the same layout. |
+| III-C, Eqs. (6)–(8) | `actions.ActionSpace.weights`, `contracts.Envelope.project` | Unit bounds, a steering simplex per UE, mean demand ≤ 0.9 and total priority ≤ 2.7. Each block weight is divided by its dimension. Feasible commands pass unchanged. OSQP uses a 4,000-iteration limit and a tolerance of 10⁻⁶. |
+| III-D, service risk | `simulator.AnalyticalRAN`, `metrics.episode_metrics` | A UE counts once if its throughput or delay misses its target. Exceedance requires a violation fraction strictly above `epsilon`. |
+| IV-A/B, supervision and learning | `data.Episode.features`, `learning.ImpactModel`, `learning.federated_average` | Train on observations and executed commands. Sample-weighted updates include the 256–128 trunk and both heads. The residual 128–32–128 adapter and training statistics remain local. |
+| IV-C, support and risk | `calibration.RiskCalibrator` | Use training scales and block-normalized distances. Fit the 95th percentile of leave-one-out distances and the nonnegative 90th-percentile residual margin on calibration data. The default adjusted-risk cutoff is 0.10. |
+| IV-D/E, Algorithm 1 | `synthesis.candidate_actions`, `synthesis.EnvelopeSynthesizer`, `contracts.Envelope.sample` | Repair and deduplicate 32 anchors, 48 coupling-directed perturbations and 48 block perturbations. Require 16 survivors. Anchor the 5th/95th percentile box and the 95th percentile coupling limits at the closest passing candidate. Verify 32 hit-and-run samples per attempt, with up to three half-size shrinks toward the anchor. |
+| Algorithm 2 | `controller.PandoraController`, `integration.JsonlSession` | Check proposal support and envelope version, project as needed, then check current output support and risk. Recheck changed deliveries. A failed delivery or rejected read-back triggers a neutral retry. |
+| V, evaluation | `experiment.run_experiment`, `metrics.repetition_metrics`, `metrics.summarize_repetitions` | Pair traces, pool scored site-slots within each repetition and bootstrap paired repetitions. See the [protocol and output guide](reproducibility.md). |
 
-## Values directly supplied by the manuscript
+## Matched comparisons
 
-- 4 sites; 20 UEs and 2 cells per site; 3600 one-second slots per episode.
-- Contracts every 30 slots; FL every 600 slots.
-- Four training, one calibration and one test episode per seed; 20 seeds.
-- Shared MLP layers 128, 128, 64; ReLU; Adam at 0.001; batch 256; three local epochs.
-- 128 candidates: 1 current, 15 recent, 64 perturbations, 48 domain samples.
-- `epsilon = kappa = .10`; `delta_cal = .05`; support quantile .95.
-- Box quantiles .10/.90; coupling quantile .90; minimum safe count 24.
-- 64 verification samples; shrink factor .20; maximum 3 shrinks.
-- Fallback box .20/.80 and coupling quantile .80; fallback must contain neutral action.
-- Projection block weights 1.0, 1.5, 2.0; numerical tolerance 1e-5.
-- 10,000 seed-level bootstrap resamples for the paper-scale configuration.
+The coupling template has two cell, three slice and six slice–cell rows with respective caps of 0.65, 0.65 and 1.10. GO-HP uses the static hard region with Pandora's input and output checks. Pandora adapts the bounds and coupling levels every 30 slots. Removing fitted row families preserves directed sampling, static candidate repair and the fallback limits. The fallback envelope intersects the static hard region with a radius-0.15 box around neutral.
 
-## Explicit implementation choices
+Per-slot repair screens fresh candidates on each supported proposal. The static-envelope ablation freezes the fitted region after calibration. Budgeted selectors limit optional corrections while preserving mandatory fallback. The learning comparisons include local-only, shared-only and centralized pooled updates. `learning.adapt_site` fits a fresh private adapter with frozen shared parameters. The four-site configuration does not supply a fifth-site trace.
 
-### Action domain and coupling template
+The reference comparators use fixed settings. The runner omits the paper's hyperparameter search.
 
-The action domain uses `rho ∈ [0,1]^U`, `nu ∈ [0,1]^(U×G)` with per-UE sum 1, `omega ∈ [0,1]^U`, and `sum(rho) <= G`. The operator template defines the rows of H.
+- `scheduler-inspired` selects the largest deficit with cyclic tie-breaking and holds the other two command blocks at their previous values. `qacm-inspired` uses a proportional-fair service proxy and at most 32 coordinate trials.
+- `frl-adapted` learns a 256–128 resource actor through a frozen local one-step critic, using normalized throughput, union-SLA violations and RMS resource change. It averages the actor weights by sample count.
+- `safeslice-adapted` uses a local cost predictor to compare the original allocation and ±0.10 resource changes. It adds normalized predicted delay and exceedance probability. Both resource-only adaptations retain the common steering and priority proposals subject to the hard-domain constraints.
+- The older names `scheduler-reference`, `qos-reference` and `pandora-no-calibration` select the scheduler, QACM and zero-margin variants respectively. `static` uses the fixed fallback envelope. `pandora-static` freezes a fitted envelope.
 
-`actions.ActionSpace.coupling_template` builds:
+## Simulation boundary
 
-```text
-resource / steering: nu[u,g]/G - (U/G)*rho[u] <= 0.20
-resource / QoS:      omega[u]  - (U/G)*rho[u] <= 0.35
-slice reserve:     -sum(rho[u] for u in slice s) <= -0.10*G*|s|/U
-```
-
-The neutral action is `rho=0.8G/U`, `nu=1/G`, `omega=.5`. The reserve and coupling limits contain that action. Configure H, limits, and the neutral policy together when adapting the controller to a new deployment.
-
-Fallback quantiles are expanded just enough to include neutral, then intersected with the operator limits. Incompatible limits are rejected. Empty calibration data produces a singleton neutral contract. The fallback's geometric nonemptiness is not an SLA-risk guarantee.
-
-### Learning and calibration
-
-The private adapter is an affine scale/bias residual on the 64-dimensional trunk output. Trunk and both output heads are shared. Five target scales are fixed at `[100 Mbps, 100 ms, 1, 1, 1]`; the regression loss sums squared normalized errors per sample. No test-fitted scaling is used.
-
-The loss weights are `eta_risk=1` and `eta_loc=1e-4`. Adam is reinitialized at each local update; a site-private deterministic shuffle generator persists. Training uses chronological H-slot blocks of pre-collected training episodes, one block per FL round, rather than silently fitting calibration/test samples. At each broadcast the calibration margin and support model are refreshed. Test episodes freeze neural weights and risk calibration; runtime contracts still refresh every K slots.
-
-Standard-deviation floors are 1e-3 for support coordinates. This avoids division by zero on constant channels or slices. The leave-one-out support threshold uses k=2 nearest neighbors, so the self-distance is excluded. The same calibration partition supplies support statistics and residuals, as specified in the manuscript.
-
-### Candidate verification
-
-Gaussian perturbations use standard deviation .05 before hard-domain normalization. Domain samples use Dirichlet steering and resource proportions. Early slots repeat available history to preserve the specified candidate count; repeated candidates are not statistically independent evidence.
-
-Verification uses hit-and-run samples in the affine hull, initialized with a feasible point and an LP Chebyshev center. There are 32 burn-in moves and 3 moves per retained sample. Samples can be correlated; the procedure is a finite numerical screen, not exhaustive verification.
-
-The safe-set medoid uses Euclidean action distance. Quantile intersections need not contain the unconstrained medoid. If necessary, the implementation chooses the feasible screened candidate minimizing distance to the entire safe set. If no screened candidate is feasible, it falls back. This conservative edge-case resolution is additional to the manuscript's pseudocode. Shrinking toward a feasible anchor preserves nested regions.
-
-QP absolute/relative tolerances are internally set to one tenth of the requested action-feasibility tolerance. Every returned action is checked against the domain and full contract. Solver failure activates fallback; failure of the fallback QP uses its checked neutral action and records the reason. Applied actions are never normalized after the QP.
-
-### Simulation and experimental protocol
-
-Traffic is gamma-distributed with pre-generated bursts. Channels are correlated synthetic SINR samples converted via `B log2(1+SINR)`. UE slice assignment is stable across episodes for a site, and the four traffic profiles change slice proportions.
-
-Simulation settings include 20 MHz bandwidth, 5 Mbit queues, 5 ms path delay, slice minimum rates `[1,.15,.02]` Mbps and delay limits `[150,50,500]` ms. QoS priorities multiply resource service weights by `.5+omega`; cell overload is shared within the plant. These plant dynamics are intentionally exposed in `simulator.py`.
-
-Training/calibration collection uses 15% independent domain exploration and otherwise perturbed xApp proposals. This collection policy is shared across methods within a seed. Held-out tests use identical pre-generated channel/traffic seeds but evolve their own queues under each controller.
-
-The normalization of reported projection distance is `D/sqrt(sum(weights))`, the weighted RMS distance across unit-range coordinates. Raw distance is also retained.
-
-## Execution interfaces
-
-- The default backend runs the traffic, SINR, queue, and resource-sharing dynamics in `simulator.py`.
-- `pandora control` exposes the JSONL telemetry, proposal, projection, and application-acknowledgement boundary.
-- `pandora train` consumes site-local NPZ episodes; the SINR importer accepts external channel traces.
-- Federated orchestration runs synchronously in one process with a model-only server interface.
-- Comparison methods are `independent`, `static`, `adaptive`, `scheduler-reference`, and `qos-reference`; ablations disable individual Pandora components.
-
-The manuscript calls the non-learning comparator “Adaptive Contract” in Table I and surrounding text, but “Static Contract” in Table II. This repository exposes both `adaptive` and `static` explicitly instead of silently conflating them.
+`AnalyticalRAN` approximates packet routing, FIFO delay and proportional-fair scheduling in batches of up to 100 ms. The default channel generator uses synthetic links. Importing SINR changes capacity inputs only. The repository omits the paper's ns-3/ns-O-RAN callbacks, QuaDRiGa traces, PHY retransmissions and packet-level reordering measurements. The [external interface](integration.md) requires a separate platform to supply those measurements.

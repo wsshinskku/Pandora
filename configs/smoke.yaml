@@ -4,8 +4,9 @@ simulation:
   users: 6
   cells: 2
   slots: 90
+  warmup: 30
   train_episodes: 4
-contract:
+envelope:
   period: 30
 learning:
   fl_period: 90

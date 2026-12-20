@@ -1,126 +1,152 @@
 # External RAN integration
 
-Pandora's policy boundary is independent of transport. The repository provides a working JSON-lines process interface and a channel importer. Connect E2AP, E2SM, or ns-3 scheduling hooks on the platform side to apply the projected vector and return post-execution measurements.
+`pandora control` reads newline-delimited JSON from stdin and writes one reply per
+line to stdout. One process owns one site's frozen model, calibration, envelope
+state and local audit for a single episode.
 
-## Upstream projects
+The runnable example uses the analytical Python environment. The paper uses
+ns-3.38 from ns-O-RAN (revision `8898dc9`) with QuaDRiGa 2.8.1. That setup
+requires platform-side callbacks for fractional steering, scheduling, command
+read-back and packet-level measurement. This repository supplies the policy
+interface. It does not include those native callbacks, E2AP/E2SM transport,
+the paper's channel traces or the simulator build.
 
-- [O-RAN SC ns-3 E2 module](https://github.com/o-ran-sc/sim-ns3-o-ran-e2): the upstream README describes its ns3-mmWave extension and custom e2sim dependency. Pin mutually compatible commits in your deployment environment rather than assuming a generic ns-3 release works.
-- [ns-O-RAN framework](https://openrangym.com/ran-frameworks/ns-o-ran): upstream integration information.
-- [Fraunhofer HHI QuaDRiGa](https://github.com/fraunhoferhhi/QuaDRiGa): official channel generator and its own license. Export channel/SINR traces from your actual scenario; record the scenario and trace configuration alongside imported samples.
-- [OSQP Python interface](https://osqp.org/docs/interfaces/python.html): the sparse QP interface used by the contract projector.
+## Try the loop
 
-These dependencies are not downloaded or built by `pip install pandora-oran`. The package name here identifies the local source distribution; install this checkout as documented in the README.
-
-## Control loop
-
-```text
-platform observes context o_t and collects proposal a_bar_t
-    → send JSON step to pandora control
-    ← receive projected action a_tilde_t
-platform applies rho/nu/omega with its configured control hooks
-platform measures actual a_exec_t and post-action y_(t+1)
-    → include that acknowledgement with the next step
-```
-
-Use the runnable example first:
+After installing the checkout, run these commands from the repository root.
 
 ```bash
-pandora run --config configs/smoke.yaml --output runs/bridge-training
+pandora run --config configs/smoke.yaml --methods pandora --output runs/bridge-training
 python examples/external_loop.py --run runs/bridge-training --output runs/bridge-audit.jsonl
 ```
 
-The example starts a separate Python controller process and exchanges one request/reply per slot. Its plant is the Python RAN environment. The final `finish` request acknowledges the last action, so the last transition is not lost.
+The example selects the first repetition, first seed and site 0. It reads
+`config.json` from the run, derives the site's slice IDs and launches the
+controller. For another saved policy, add its name to the training run's
+`--methods` list and pass, for example, `--method go-hp` to the Python script.
+Use a fresh output directory and audit path for each run.
 
-To launch the policy directly (replace the six slice IDs with the actual site's assignments):
+To use your own data, supply a local YAML file to `pandora train --config` and
+point `--data` at directories named `site-0`, `site-1`, etc. Each site supplies
+`train-*.npz` and one `calibration-*.npz` in the format written by
+`pandora.data.Episode.save`. Use independent episode IDs and keep test episodes
+out of training and calibration. A local config can specify `simulation.users`,
+`simulation.cells`, `simulation.sites`, `simulation.train_episodes`, `envelope`,
+`learning` and `threads`. The controller reads the saved settings from its
+checkpoint, so it takes no extra YAML file.
+
+For a trained external site, set `UE_SLICE_IDS` to its comma-separated slice IDs
+in UE order and launch the policy as a child process.
 
 ```bash
-pandora control --checkpoint runs/bridge-training/seed-0/site-0/pandora.pt --calibration runs/bridge-training/seed-0/site-0/calibration-4.npz --slices 0,0,1,1,2,2 --audit runs/site-0-audit.jsonl
+pandora control --checkpoint runs/trained/site-0/pandora.pt \
+  --calibration runs/trained/site-0/calibration.npz \
+  --slices "${UE_SLICE_IDS}" --audit runs/site-0-audit.jsonl
 ```
 
-`--slices` cannot be guessed from the model dimensions. It defines the site-specific reserve rows and must match the deployment topology.
+For a `pandora run` checkpoint the site directory is
+`seed-<seed>/site-<site>`, nested inside `rep-<index>` for multiple repetitions.
+Its calibration file is `calibration-<train_episodes>.npz`. Pair each checkpoint
+with its exact calibration file. Format 2 records the method, dispatch seed,
+local predictor state, preprocessing parameters, configuration and calibration
+file digest. The loader checks dimensions and slice order against available
+calibration features. Older checkpoints with one priority per UE require
+retraining. Keep site checkpoints, calibration records and audits private.
 
-## Protocol v1
+## Observation and action layout
 
-Every line is one JSON object. Slots are zero-based and consecutive. Only identical retries of the most recently accepted request return the cached response; a changed or older retry is rejected. Use one process per site. A new process begins a new episode at slot 0; persistent resume is not implemented.
+Use raw physical units. The predictor applies training-set standardization.
+A missing observation entry uses JSON `null` and the stored training median.
+All other array entries must be finite numbers. UE, cell and slice order must
+stay fixed. Slice IDs 0, 1 and 2 denote eMBB, latency-sensitive and best-effort
+traffic.
 
-First request:
+For `U` users and `G` cells the action has `A = U + U*G + 3` entries. Concatenate
+demand weights `rho[U]`, steering shares `nu[U,G]` in UE-major order and slice
+priorities `omega[3]`. Every block uses [0, 1] and each UE's shares sum to one.
+Raw proposals may exceed the aggregate budgets. Delivered commands must also
+satisfy mean demand at most 0.9 and total priority at most 2.7. The neutral
+command has demand and priority 0.5 and equal shares `1/G`.
 
-```json
-{
-  "version": 1,
-  "type": "step",
-  "slot": 0,
-  "observation": ["O finite numeric feature values; see layout below"],
-  "proposal": ["A finite numeric action values"],
-  "feedback": null
-}
-```
-
-The string entries above describe array lengths; they are schema notation, not a runnable request. The example script generates valid numeric messages.
-
-Response:
-
-```json
-{
-  "version": 1,
-  "slot": 0,
-  "action": ["A projected numeric action values"],
-  "fallback": true,
-  "intervention": true,
-  "projection_distance": 0.12,
-  "reason": "unsupported-proposal"
-}
-```
-
-At slot `t > 0`, add the previous slot's acknowledgement:
-
-```json
-{
-  "slot": 0,
-  "executed": ["A actually applied numeric action values"],
-  "kpis": [100.0, 12.0, 0.01, 0.05, 0.9]
-}
-```
-
-KPI order is `[site_total_throughput_Mbps, mean_UE_delay_ms, loss_ratio, UE_violation_ratio, Jain_fairness]`. `feedback.slot` must be `t-1`. Request `{"version":1,"type":"finish","slot":T,"feedback":...}` after the last execution. Errors return a JSON object with `error` and do not advance a validated protocol slot.
-
-The policy validates hard action-domain compliance and numeric dimensions. It records proposal, projection, actual execution and feedback in the local audit. A platform that discretizes or otherwise changes the projected action must report the actual applied vector and separately assess whether its mapping preserves the contract. Do not label this mapping as identity unless verified.
-
-## Feature and action order
-
-The default observation is the concatenation of:
-
-| Block | Length | Scaling |
+| Observation block in wire order | Length | Units |
 |---|---:|---|
-| Per-UE incoming rate | U | Mbps / 10 |
-| Per-UE, per-cell capacity, row-major | U×G | Mbps / 200 |
-| Per-UE slice one-hot, row-major | U×3 | Slice IDs 0/1/2 |
-| Queue occupancy | U | Mbit / configured buffer Mbit |
-| Previous per-UE throughput | U | Mbps / 10 |
-| Previous per-UE delay | U | ms / 1000 |
-| Cell load | G | Resource occupancy ratio |
+| Previous-window arrivals | U | Mbps |
+| Queue occupancy | U | Mbit |
+| UE–cell capacity estimate, UE-major | U × G | Mbps |
+| Slice one-hot indicators, UE-major | U × 3 | 0 or 1 |
+| Previous per-UE throughput | U | Mbps |
+| Previous per-UE delay | U | ms |
+| Previous per-UE confirmed loss | U | ratio |
+| Previous cell utilization | G | ratio |
+| Previous delivered command | A | action order above |
 
-Thus `O = U×(G+7)+G`. The action concatenation is `[rho(U), nu(U×G), omega(U)]`, so `A = U×(G+2)`. Model input length is `O+A`. Share the same schema across sites, or change the model and data adapters consistently before training.
+The observation length is `O = U*(8+G) + G + A`. The 20-UE, two-cell setup
+uses 265 observation values, 63 action values and 328 predictor inputs. The
+six-UE smoke configuration uses 83, 21 and 104 respectively. At initialization
+the example uses the neutral command for the previous action.
 
-The package records all five KPI outcomes. It does not infer real KPI values from projected actions in external-control mode. Training is a separate explicit command using acknowledged transitions converted to `Episode` files.
+## Protocol v2
 
-## QuaDRiGa/SINR import
+Keep the platform paused through dispatch and read-back. Slots start at zero
+and increase by one. Every request includes `version: 2`, `type` and `slot`.
+The executable example builds numeric messages in the required order.
 
-Export a CSV with a row for every `(slot, ue, cell)`, using zero-based indices:
+1. Send a `step` with `observation`, `proposal` and `feedback`. Set `feedback` to
+   `null` for slot 0. The reply contains the command in `action`, `attempt: 0`,
+   the preliminary fallback and intervention flags, projection distance and
+   reason. Refreshes and candidate queries do not advance simulated service.
+2. Apply the command at the scheduling interface. Send a `readback` for the
+   **same slot and attempt** with `executed` set to the actual applied vector.
+   Report a failed delivery as `null`. The example assumes identity read-back.
+   A platform that clips or quantizes the command must report that change.
+3. A changed command must satisfy the hard domain, current support and risk
+   checks. Failure returns `accepted: false`, `attempt: 1` and the neutral
+   `action`. Dispatch that command and send a second `readback` for the same
+   slot with `attempt: 1`. Only exact neutral confirmation completes this retry.
+   On an error keep the platform paused. The controller preserves the first
+   failure reason.
+4. After `accepted: true`, advance exactly one service window and collect the
+   KPIs. The next `step` includes `feedback` with the completed slot number
+   and five `kpis` in the order below. An optional `executed` echo must equal
+   the confirmed vector.
+5. After the last service window, send `finish` at the next slot with the last
+   feedback. This commits the final audit record. A successful reply contains
+   `finished: true`.
 
-```csv
-slot,ue,cell,sinr_db
-0,0,0,12.5
-0,0,1,9.2
+For example, a failed initial delivery at slot 0 is reported as
+
+```json
+{"version":2,"type":"readback","slot":0,"attempt":0,"executed":null}
 ```
 
-The file must contain the entire configured Cartesian grid; duplicate/missing indices are errors. Convert dB to linear SINR before the Shannon formula; the importer handles this explicitly.
+KPI order is total throughput (Mbps), mean delay (ms), online loss ratio,
+UE violation ratio and Jain fairness. Online loss uses confirmed drops divided
+by drops plus deliveries in that window, with zero for an empty denominator.
+Exclude end-of-episode drain results from online features and feedback.
+
+Each completed slot produces one JSON audit record with the imputed observation,
+proposal, selected command (`projected`), confirmed delivery (`executed`), KPIs,
+final path, first failure reason, neutral retry flag, model and calibration IDs,
+and refresh diagnostics. `planning_ms` measures controller computation after the
+refresh and before the external read-back. Measure IPC, actuator and read-back
+latency separately when checking a deployment's end-to-end budget.
+
+An identical repeat of the latest accepted request returns its cached reply.
+Errors contain an `error` field. Do not mix protocol versions, skip slots or
+resume an old audit. The legacy v1 interface accepts delayed `executed` and
+`kpis` together in feedback for existing clients. That timing cannot provide
+a same-window neutral retry. Use v2 for Algorithm 2.
+
+## Channel trace import
+
+Export a CSV with header `slot,ue,cell,sinr_db` and exactly one row per
+zero-based `(slot, ue, cell)` combination. The importer converts dB to linear
+SINR and applies the Shannon capacity formula.
 
 ```bash
-pandora import-trace data/sinr.csv --slots 3600 --users 20 --cells 2 --bandwidth-mhz 20 --output data/channel.npz
+pandora import-trace data/sinr.csv --slots 600 --users 20 --cells 2 \
+  --bandwidth-mhz 100 --output data/channel.npz
 ```
-
-The result contains `capacity_mbps[T,U,G]`. The simulation backend accepts it through the Python API:
 
 ```python
 import numpy as np
@@ -134,4 +160,10 @@ with np.load("data/channel.npz", allow_pickle=False) as trace:
     )
 ```
 
-This substitutes channel capacities only. Queueing, service and KPIs remain analytical and must retain that backend label. A true ns-3 run instead uses platform-side traces and the JSONL control loop, with post-execution KPI collection in ns-3.
+Imported capacities replace the channel draw only. The backend still computes
+analytical queueing, service and KPIs. For native experiments, collect outcomes
+on the simulator side and feed them through the control protocol. Consult the
+[ns-O-RAN framework](https://openrangym.com/ran-frameworks/ns-o-ran),
+[O-RAN SC ns-3 E2 module](https://github.com/o-ran-sc/sim-ns3-o-ran-e2)
+and [QuaDRiGa](https://github.com/fraunhoferhhi/QuaDRiGa) projects for their
+respective distributions and licensing.

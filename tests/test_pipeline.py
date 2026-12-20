@@ -102,7 +102,7 @@ def test_complete_run_checkpoint_and_acknowledgement_protocol(tmp_path):
     assert set(result) == {"independent", "adaptive", "pandora"}
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["status"] == "complete" and not manifest["paper_results_reproduced"]
-    assert result["pandora"]["fairness"]["ci95"] is not None
+    assert result["pandora"]["fairness"]["ci95"] is None
     environment = AnalyticalRAN(config.simulation, 1, 0, 2)
     local = output / "seed-1" / "site-0"
     controller = load_controller(
@@ -139,3 +139,70 @@ def test_complete_run_checkpoint_and_acknowledgement_protocol(tmp_path):
     np.testing.assert_array_equal(record["projected"], response["action"])
     with pytest.raises(ValueError, match="empty"):
         run_experiment(config, output)
+
+
+def test_paired_repetitions_share_predictor_and_exclude_warmup(tmp_path):
+    import csv
+
+    from pandora.data import Episode
+
+    config = tiny_config()
+    config.repetitions = 2
+    config.seeds = [3]
+    config.simulation.warmup = 4
+    config.envelope.period = 4
+    config.learning.fl_period = 5
+    methods = ["go-hp", "pandora"]
+    results = run_experiment(config, tmp_path, methods, progress=lambda _: None)
+    assert results["pandora"]["slots"]["mean"] == 16
+    assert results["pandora"]["fairness"]["ci95"] is not None
+    with (tmp_path / "telemetry.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2 * 2 * 16 and min(int(row["slot"]) for row in rows) == 4
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    delta = metrics["paired_difference_from_pandora"]["go-hp"]["throughput_mbps"]
+    assert delta["mean"] == pytest.approx(
+        results["pandora"]["throughput_mbps"]["mean"] - results["go-hp"]["throughput_mbps"]["mean"]
+    )
+    training_seeds = []
+    for rep in range(2):
+        folder = tmp_path / f"rep-{rep}"
+        logs = json.loads((folder / "training-3-pandora.json").read_text())
+        assert [x["samples"] for x in logs] == [[5, 5], [10, 10], [12, 12]]
+        training_seeds.append(logs[0]["fit_seed"])
+        diagnostics = json.loads((folder / "diagnostics.json").read_text())
+        assert diagnostics["go-hp"]["prediction"] == diagnostics["pandora"]["prediction"]
+        assert diagnostics["pandora"]["prediction"]["0"]["records"] == 8
+        assert diagnostics["pandora"]["screening"]["calls"] == 4
+        assert diagnostics["go-hp"]["screening"]["calls"] == 0
+        local = folder / "seed-3" / "site-0"
+        assert len(Episode.load(local / "test-pandora.npz").kpis) == 12
+        ids = {
+            Episode.load(local / name).episode_id
+            for name in ("train-0.npz", "calibration-1.npz", "test-pandora.npz", "prediction.npz")
+        }
+        assert len(ids) == 4
+    assert training_seeds[0] != training_seeds[1]
+
+
+def test_nominal_training_is_preserved_under_load_and_speed_sweeps():
+    from pandora.experiment import collect_episode
+
+    cfg = tiny_config()
+    before = collect_episode(cfg, 0, 0, 0, "train")
+    cfg.simulation.load = 1.25
+    cfg.simulation.speed_kmh = 60
+    after = collect_episode(cfg, 0, 0, 0, "train")
+    np.testing.assert_array_equal(before.features, after.features)
+    np.testing.assert_array_equal(before.kpis, after.kpis)
+
+
+def test_episode_channels_are_disjoint_and_traffic_survives_route_changes():
+    cfg = tiny_config().simulation
+    train = AnalyticalRAN(cfg, 5, 0, 0)
+    test = AnalyticalRAN(cfg, 5, 0, 2)
+    assert not np.array_equal(train.capacities, test.capacities)
+    cfg.independent_routes = True
+    shifted = AnalyticalRAN(cfg, 5, 0, 2)
+    assert not np.array_equal(shifted.capacities, test.capacities)
+    np.testing.assert_array_equal(shifted.packet_counts, test.packet_counts)
