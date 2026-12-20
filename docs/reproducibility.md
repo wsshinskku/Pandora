@@ -1,80 +1,66 @@
 # Reproducible experiments
 
-## Execution levels
+## Choose the workload
 
-| Configuration | Purpose | What it establishes |
-|---|---|---|
-| `configs/smoke.yaml` | Small CPU run, 2 sites × 6 UEs × 90 slots | The complete software pipeline executes |
-| `configs/paper.yaml` | Paper-scale topology, time scales and algorithm parameters | Scaling the Python RAN experiment |
-| External NPZ episodes + `pandora train` | Learn on separately acquired post-execution data | Applicability to the provided dataset, subject to its provenance |
-| External RAN + `pandora control` | Apply contracts to a platform's actual control surface | Requires separately validated telemetry and enforcement hooks |
-
-## Dataset partitioning
-
-For a seed, episodes 0–3 are training, episode 4 is calibration, and episode 5 is testing under the default configuration. The number of training episodes is configurable; the two subsequent episode IDs remain distinct. `partition_episodes` rejects duplicate IDs. `LocalLearner.fit` accepts only training episodes. `RiskCalibrator.fit` accepts only calibration episodes.
-
-Only actually executed actions are model inputs. The simulation backend applies the projected vector unchanged. The external integration additionally records acknowledgements, preserving any difference between requested and executed vectors.
-
-Collection and evaluation use separate random streams. Traffic and channels are generated before actions are executed, so random policy sampling cannot change a method's exogenous trace. A common initial shared model is copied to every site; local shuffling is seeded independently. Each ablation starts from the same initialization and collection data for that seed.
-
-Test labels never optimize neural parameters or calibrate risk. The adaptive baseline is explicitly an online, nonparametric controller and can update its box using its past test-episode feedback. Pandora refreshes contracts from current observations/proposal history, with frozen test-time model parameters.
-
-## Metrics and uncertainty
-
-1. Compute throughput, delay, loss, fairness and SLA outcomes for each post-action slot.
-2. Compute mean and tail metrics within each site test episode.
-3. Average site metrics to obtain one observation per seed.
-4. Resample seed-level observations with replacement 10,000 times in the paper-scale configuration.
-5. For comparisons, subtract the Pandora result within each matching seed first, then bootstrap those differences.
-
-Intervals are percentile 2.5%–97.5% intervals; they may be asymmetric. A single seed reports no interval. Small seed counts are only a smoke test of the statistics code. Risk AUROC is `null` when test labels contain only one class. The ECE uses 10 equal-width probability bins, including probability 1 in the last bin.
-
-The `reliability` section of `metrics.json` contains KPI MAE in physical units, raw-risk AUROC/Brier/ECE, support coverage, the fraction of synthesis periods experiencing any verification failure, and local calibration values. Fallback and intervention ratios are in the main summary. Raw probabilities are assessed separately from upper-risk screening scores.
-
-## Example commands
+Run from the repository root after installation. Use a new output directory for every run.
 
 ```bash
 pandora validate --config configs/paper.yaml
-pandora run --config configs/smoke.yaml --output runs/smoke --seeds 0 1 2
-pandora ablate --config configs/smoke.yaml --output runs/ablation --seeds 0 1 2
-pandora sweep --config configs/smoke.yaml --output runs/sweep --values 0.5 1.0 1.5 --seeds 0 1 2
-pandora plot runs/smoke
+pandora run --config configs/smoke.yaml --output runs/smoke --methods independent go-hp pandora
+pandora run --config configs/paper.yaml --output runs/one-seed --seeds 0 --repetitions 1 --methods go-hp pandora
 ```
 
-Use separate output roots to compare software revisions. Each manifest records the Python source SHA-256, dependency versions, backend label and completion status. A failed run can leave an incomplete directory marked `running`; inspect it and choose a new output directory. There is no automatic resume or mixed-run append behavior.
+The smoke configuration uses two sites, six UEs per site and 90 slots. The last command checks the four-site topology with one seed and one repetition. Omit **both** overrides for 50 repetitions of the same 20 seeds. That workload trains models for 1,000 seed–repetition pairs and can require substantial time and storage. Both configurations run the [Python analytical backend](paper-to-code.md#simulation-boundary).
 
-`requirements-tested.txt` records the resolved packages in the local validation environment. It includes a CPU PyTorch index. `pyproject.toml` defines the supported dependency ranges for normal installs. Cross-platform floating-point results need not be bitwise identical even when seeds match.
-
-## External episode training
-
-Use the `Episode` schema to write files:
-
-```python
-import numpy as np
-from pandora.data import Episode
-
-# Arrays obtained from your RAN: observations[N,O], actions[N,A], outcomes[N,5].
-# The three action arrays may differ; do not overwrite executed with proposed.
-episode = Episode(
-    episode_id=0,
-    split="train",
-    observations=np.asarray(observations),
-    proposals=np.asarray(proposals),
-    projected=np.asarray(projected),
-    executed=np.asarray(executed),
-    kpis=np.asarray(outcomes),
-)
-episode.save("data/site-0/train-0.npz")
-```
-
-This snippet defines the schema; the array variables must come from your telemetry collector. Arrange all sites under the same root, with configured training-episode counts and one calibration episode per site. The synchronous runner requires equal total training horizons across sites.
+Use `pandora ablate` to run the Pandora variants. Select a sweep explicitly with `--parameter`. The correction-budget sweep defaults to the risk-targeted and random selectors. Other sweeps default to independent execution, GO-HP and Pandora.
 
 ```bash
-pandora train --config configs/paper.yaml --data data --output runs/external-models --seed 0
+pandora ablate --config configs/smoke.yaml --output runs/ablation
+pandora sweep --config configs/smoke.yaml --output runs/refresh --parameter period --values 5 15 30
+pandora sweep --config configs/smoke.yaml --output runs/budgets --parameter correction_budget
 ```
 
-Files named `test-*.npz` are not loaded by this command. Episode metadata is still validated. Keep site IDs, UE order, slice assignments, action semantics and feature normalization identical across collection and deployment. The shared model assumes compatible feature/action dimensions across sites.
+## Data and random streams
 
-## Reading an unpromising result
+- Each site and seed has four training episodes, one calibration episode and one service test episode. When evaluating a gated method, the runner collects a separate prediction episode. All learning scopes use the same held-out actions and outcomes. The collection policy draws a normalized proposal (60%), neutral (20%) or a local perturbation of the previous command (20%). Only executed commands enter supervised features.
+- Trace seeds fix traffic, topology and channels across methods and repetitions for a given condition. Each policy evolves its own queues. The implementation uses separate repetition-dependent seeds for model training and candidate sampling. For repetition zero the fit seed equals the trace seed. Later repetitions derive it from the trace seed and repetition index using NumPy’s `SeedSequence`. The dispatch seed is `1000 * fit_seed + site + 17`. This seed schedule is a local implementation choice.
+- The analytical simulator fixes waypoint routes by site and seed. It draws independent episode traffic and unit-mean Rayleigh power gains averaged across service windows. Stationary links keep their first gain. For a route-shift test, set `simulation.independent_routes` to `true` in a copy of the config. A new route can put even valid proposals outside local support. Check `supported` and `fallback_input` before interpreting differences. These channel choices apply only to synthetic traces.
+- Each 60-slot learning round uses the cumulative training prefix. Four 600-slot training episodes yield 40 rounds. The pooled comparison interleaves site minibatches and shares the optimizer across sites. Calibration estimates local support and risk margins without gradient updates.
+- Evaluation freezes model parameters and calibration. Load and mobility sweeps change the service and prediction environments. Training and calibration always use nominal load and 3 km/h. Envelopes still refresh during dispatch. A change in UE count changes the input and action dimensions and requires retraining.
 
-The empirical margin `max(0, quantile(z-p))` can be large if high-risk outcomes are underpredicted. With a 0.10 risk budget, the safe candidate set may then be empty. The correct outcome is fallback, not suppressing the margin to obtain favorable plots. Inspect calibration class balance, model error, support distances, data coverage and the deployment distribution. Report ablations separately; do not silently relax thresholds.
+## Scoring and uncertainty
+
+For the paper configuration, each policy observes all 600 one-second slots. Service scoring excludes the first 240. Pool the remaining 360 slots across 20 seeds and four sites to obtain **28,800 scored site-slots per repetition**. Offline packet loss covers the full episode and a drain of up to five seconds with arrivals stopped. In summary.csv, `offline_loss_ratio` counts undelivered packets after the drain, while `loss_ratio` averages the online slot loss from confirmed drops and deliveries.
+
+Compute mean throughput and delay, the lowest throughput decile mean (B10), the highest delay decile mean (W10) and timing p99 within each repetition. Average these summaries over repetitions. Pool event counts and denominators for rates. The strict `violation_ratio > 0.10` test requires at least three of 20 UEs to violate an SLA.
+
+Paired differences use **Pandora minus comparator** within the same repetition, before rounding. Positive throughput and negative delay differences favor Pandora. Strict wins exclude ties. The paper configuration resamples whole repetitions 10,000 times for 95% percentile intervals. These intervals capture variability across runs with fixed traces. One repetition yields a null interval regardless of seed count.
+
+The runner scores every post-warm-up prediction record. With 20 seeds this yields 7,200 records per site per repetition. The paper reports 7,128, and its record selection is unavailable here. Prediction metrics use raw risk probabilities for AUROC, Brier score and ECE. The code defaults to ten equal-width ECE bins and returns null AUROC for a single class. KPI errors are available in physical units and training-set standard deviations. Dispatch diagnostics separately group accepted adjusted scores, fallbacks and ungated actions.
+
+The 20 ms dispatch deadline starts after any synchronous refresh. Refresh timing includes only refresh calls. Amortized time averages dispatch plus refresh over all scored slots, counting zero refresh time between calls. Timing and deadline-triggered fallback can vary by host even with fixed random streams.
+
+## Outputs
+
+| Path | Contents |
+|---|---|
+| `config.json`, `manifest.json` | Resolved settings, backend, package versions, source hash and run status |
+| `summary.csv` | Method and metric estimates with interval endpoints and repetition counts |
+| `metrics.json` | `summary`, `repetition_metrics` and `paired_difference_from_pandora` (Pandora minus comparator) |
+| `telemetry.csv` | Scored slots only, including service, timing, dispatch paths and per-block changes |
+| `performance.png` | Throughput CDF, delay CCDF and intervention rates |
+| `rep-{rep}/diagnostics.json` | Per-method dispatch and score bins, screening counts, offline packet counts, site summaries and per-site predictor evaluation for gated methods |
+| `rep-{rep}/training-{seed}-{method}.json` | Training rounds, sample counts, losses, calibration margins and upload sizes |
+| `rep-{rep}/seed-{seed}/site-{site}/` | Full NPZ episodes including warm-up, offline loss by packet size and, for gated methods, checkpoints and envelope logs |
+
+A single repetition omits the `rep-{rep}/` directory. The CLI plots up to 20,000 scored site-slots per method using deterministic reservoir sampling. Intervention rates and all tabulated estimates use the full scored data.
+
+## External episodes
+
+Use `data.Episode.save` to write `site-{site}/train-*.npz` and one `site-{site}/calibration-*.npz` under a common root. Keep episode IDs unique within each site and maintain equal training horizons and compatible observation/action layouts across sites. Record proposals, projections and delivered commands separately. The training command reads only the training and calibration files.
+
+```bash
+pandora train --config configs/smoke.yaml --data runs/smoke/seed-0 --output runs/offline --seed 0
+```
+
+See [external integration](integration.md) for the control protocol and [validation](validation.md) for checks on a small run.

@@ -1,75 +1,33 @@
-# Validation record
+# Validation guide
 
-Local validation uses Python 3.12 on Windows 11, CPU PyTorch. Exact package versions are saved in `requirements-tested.txt` and the checked-in [smoke manifest](assets/smoke-manifest.json).
-
-## Automated checks
-
-- Numerical weighted projection with a closed-form optimum.
-- OSQP solutions compared against an independent SciPy SLSQP constrained optimizer.
-- Projection identity, resource budgets, steering simplexes and full coupled feasibility.
-- Nonempty fallback containing neutral, including a singleton fallback.
-- Interior contract sampling and nested shrink feasibility.
-- Exactly 128 valid candidates and both accepted-contract and high-risk rejection paths.
-- Verification rejection across all four checks and three allowed shrinks.
-- Leave-one-out support calibration and residual upper-risk clipping.
-- Sample-weighted FedAvg and preservation of private site adapters.
-- Rejection of calibration/test data in training and duplicate episode IDs.
-- Applied-action supervision, checkpoint serialization and NPZ round trip.
-- Paired exogenous traces, tail direction, bootstrap pairing and single-class AUROC handling.
-- Missing/duplicate channel traces and invalid configuration rejection.
-- JSON scientific-notation configuration reload and small QP residuals in adaptive bounds.
-- Complete paired-seed experiment plus external acknowledgement/retry protocol.
-
-The current suite contains 21 passing tests. `ruff check` and `ruff format --check` pass. Both a source archive and a wheel build successfully.
-
-## Executed scenarios
+Run these checks from a checkout installed with the `dev` dependencies. Use fresh output paths. The [CI workflow](../.github/workflows/) also runs lint, formatting, tests, a smoke experiment, the external-process example and a package build.
 
 ```bash
-pandora run --config configs/smoke.yaml --output runs/smoke-final --methods independent static adaptive scheduler-reference qos-reference pandora
-pandora ablate --config configs/smoke.yaml --output runs/ablation
-pandora sweep --config configs/smoke.yaml --output runs/sweep-verified --values 0.5 1.0 1.5 --seeds 0 1
-python examples/external_loop.py --run runs/smoke --output runs/external-audit.jsonl
-pandora train --config configs/smoke.yaml --data runs/smoke/seed-0 --output runs/offline-training
+python -m ruff check .
+python -m ruff format --check .
+python -m pytest -q
+python -m pandora validate --config configs/paper.yaml
+python -m pandora run --config configs/smoke.yaml --output runs/check --methods independent go-hp pandora
+python examples/external_loop.py --run runs/check --output runs/check-audit.jsonl
+python -m build
 ```
 
-The external-process example records 90 acknowledged transitions, including the final slot. The sweep executes six paired seed/aggressiveness combinations and writes seed-level intervals. All four Pandora ablations execute.
+## What the checks cover
 
-The paper-scale simulation configuration also completes for seed 0:
+- **Geometry and dispatch.** Compare weighted projection against closed-form and independent constrained solutions. Test steering equalities, hard caps, neutral feasibility, anchor retention, verification failures and fallback.
+- **Learning.** Check executed-action supervision, disjoint episode IDs, private training scales and adapters, sample-weighted aggregation, pooled updates, frozen shared parameters during adaptation and leave-one-out calibration.
+- **Statistics.** Test warm-up exclusion, strict exceedance, tail direction, averaged repetition p99, rate denominators, first fallback causes, paired differences, tied risk scores and one-class AUROC.
+- **Simulation.** Check packet conservation, queue expiry, offline drain accounting, proportional-fair service, steering persistence and alternative xApp behavior.
+- **Integration.** Exercise trace pairing, checkpoint loading, changed deliveries, retries and final acknowledgements. The external-process example runs against the Python plant.
 
-```bash
-pandora run --config configs/paper.yaml --output runs/paper-one-seed --seeds 0
-```
+## Inspect a run
 
-This runs four sites with 20 UEs and two cells each, four 3600-slot training episodes, one calibration episode and one test episode per site. All 24 federated rounds finish. Independent, adaptive and Pandora evaluations each execute 14,400 test control slots across the sites. The [summary](assets/paper-scale-one-seed-summary.csv), [configuration](assets/paper-scale-one-seed-config.json) and [manifest](assets/paper-scale-one-seed-manifest.json) record the actual run.
+Check that `manifest.json` reports completion. For each method, the default smoke run has 2 sites × 1 seed × (90 − 30) slots = **120 scored site-slots**. A single repetition has no confidence interval. For Pandora, the unchanged, corrected and fallback shares sum to one. The first-cause shares sum to the fallback share.
 
-At this scale the seed-0 mean throughputs are 41.2325 Mbps (independent), 41.1206 Mbps (adaptive), and 41.2129 Mbps (Pandora). Pandora uses fallback in every slot. Seed-level confidence intervals require multiple independent seeds.
+To exercise pairing and the multi-repetition directory layout, repeat the smoke run with `--seeds 0 1 --repetitions 2` and a new output directory. Each method then contributes 240 scored site-slots per repetition. Two repetitions suffice to test the statistics code but provide little information about run-to-run variability.
 
-## GitHub Actions
+These checks cover the Python implementation and its interfaces. They cannot establish the manuscript's radio performance, real-time feasibility on another host, or deployment safety. A high fallback share can reflect poor support, a large calibration margin or a missed deadline. Inspect the first-cause counts and calibration data before interpreting service metrics.
 
-[Validation run 35524349260](https://github.com/wsshinskku/Pandora/actions/runs/35524349260) passes all three environments for implementation commit `f0332dc`:
+## Interpreting the analytical checks
 
-| Environment | Result |
-|---|---|
-| Ubuntu, Python 3.11 | Passed |
-| Ubuntu, Python 3.12 | Passed |
-| Windows, Python 3.12 | Passed |
-
-Each job checks lint/formatting, runs the test suite, executes the small experiment and external-process example, builds the package, and uploads its generated smoke summary. Subsequent documentation-only changes record these results without modifying the implementation.
-
-## Observed small-run behavior
-
-The checked smoke configuration uses two sites, six UEs/site, 90 slots, four training episodes and seed 0. Its results include:
-
-| Method | Mean site throughput (Mbps) | Mean delay (ms) | Exceedance probability | Fallback ratio |
-|---|---:|---:|---:|---:|
-| Independent | 10.8186 | 5.0168 | 0.0556 | N/A |
-| Adaptive | 10.8186 | 5.0080 | 0.0556 | N/A |
-| Pandora | 10.8186 | 5.0000 | 0.0556 | 1.0000 |
-
-The small load leaves throughput largely arrival-limited. Pandora uses fallback for all slots with this calibration/training sample. A dedicated numerical test also exercises successful learned-contract synthesis and verification.
-
-The [figure](assets/smoke-performance.png), [flat metrics](assets/smoke-summary.csv) and [resolved configuration](assets/smoke-config.json) come from the actual run. Only generated summaries and the figure are checked in; raw local episodes and model checkpoints stay under the ignored `runs/` directory.
-
-## Validation boundaries
-
-Local checks cover the Python entry point and controller subprocess protocol. GitHub Actions covers Linux and Windows as recorded above. Docker build and live external RAN integration are separate validation targets.
+A four-site local check with `configs/paper.yaml --seeds 0 --repetitions 1` exercised all three Pandora dispatch paths, 40 training rounds and 1,440 scored site-slots per method. In this synthetic run none of Independent, GO-HP or Pandora exceeded the slot threshold. This is useful for checking the pipeline but cannot establish a service advantage. More demanding traces and the external radio platform are needed for that comparison. The files under [assets](assets/) predate the current action layout.

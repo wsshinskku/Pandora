@@ -1,39 +1,62 @@
-"""Three independent black-box policies. Pandora only consumes their joint proposals."""
+"""Reference xApp families. Proposals obey local bounds before joint repair."""
+
+from collections import deque
 
 import numpy as np
+
+from .actions import simplex_projection
 
 
 class ReferenceXApps:
     def __init__(self, space, simulation):
         self.space, self.config = space, simulation
         self.previous = space.neutral()
+        self.target = space.split(self.previous)[1].argmax(axis=1)
+        self.contender = self.target.copy()
+        self.persistence = np.zeros(space.users, dtype=int)
+        self.loads = deque(maxlen=5)
+
+    def _steering(self, t):
+        if self.config.controller_family == "alternative":
+            self.loads.append(t.cell_load.copy())
+            scores = np.broadcast_to(-np.mean(self.loads, axis=0), t.capacity.shape)
+            threshold = 0
+        else:
+            ratio = np.exp2(t.capacity / self.config.bandwidth_mhz) - 1
+            scores = 10 * np.log10(np.maximum(ratio, 1e-12)) - 6 * t.cell_load
+            threshold = 3
+        best = scores.argmax(axis=1)
+        gap = scores.max(axis=1) - scores[np.arange(self.space.users), self.target]
+        qualifies = (best != self.target) & (gap >= threshold) & (gap > 0)
+        self.persistence = np.where(
+            qualifies, np.where(best == self.contender, self.persistence + 1, 1), 0
+        )
+        self.contender = best
+        switch = self.persistence >= 3
+        self.target[switch] = best[switch]
+        return np.eye(self.space.cells)[self.target]
 
     def propose(self, telemetry):
         s, c, t = self.space, self.config, telemetry
         old_rho, old_nu, old_omega = s.split(self.previous)
-        need = t.demand + t.queue / c.slot_seconds
-        resource_target = s.cells * need / max(need.sum(), 1e-12)
-        rho = 0.85 * old_rho + 0.15 * resource_target
-        # Recover SINR in dB from B*log2(1+SINR); 3 dB hysteresis.
-        sinr = 10 * np.log10(np.maximum(np.exp2(t.capacity / c.bandwidth_mhz) - 1, 1e-12))
-        current = old_nu.argmax(axis=1)
-        preferred = (sinr - 3 * t.cell_load[None]).argmax(axis=1)
-        switch = sinr[np.arange(s.users), preferred] > sinr[np.arange(s.users), current] + 3
-        target_cell = np.where(switch, preferred, current)
-        target_nu = np.eye(s.cells)[target_cell]
-        nu = 0.9 * old_nu + 0.1 * target_nu
-        rate = np.array(c.min_rate_mbps)[t.slices]
-        delay_limit = np.array(c.max_delay_ms)[t.slices]
-        urgency = np.clip(
-            0.5
-            + 0.25 * (rate - t.throughput) / rate
-            + 0.25 * (t.delay - delay_limit) / delay_limit,
-            0,
-            1,
-        )
-        omega = 0.8 * old_omega + 0.2 * urgency
-        raw = s.normalize(s.join(rho, nu, omega))
-        # Each black box remembers its own proposal; it is not trained by the coordinator.
-        self.previous = raw
+        target = self._steering(t)
+        delay_limit = np.asarray(c.max_delay_ms)
+        if c.controller_family == "alternative":
+            pressure = t.queue / np.maximum(t.recent_throughput, 1e-9)
+            rho = pressure / max(float(pressure.max()), 1e-9)
+            nu = target
+            omega = np.zeros(s.slices)
+            np.maximum.at(omega, t.slices, np.clip(t.delay / delay_limit[t.slices] - 1, 0, 1))
+        else:
+            rate = np.asarray(c.min_rate_mbps)[t.slices]
+            rho = np.clip(old_rho + 0.15 * np.clip(1 - t.throughput / rate, -1, 1), 0, 1)
+            nu = simplex_projection(old_nu + 0.10 * (target - old_nu))
+            excess = np.clip(t.slice_delay / delay_limit - 1, -1, 1)
+            omega = np.clip(old_omega + 0.20 * excess, 0, 1)
+        # Preserve the individual controllers' memories, independent of dispatch.
+        self.previous = s.join(rho, nu, omega)
+        if c.aggressiveness == 1:
+            return self.previous.copy()
         neutral = s.neutral()
-        return s.normalize(neutral + c.aggressiveness * (raw - neutral))
+        rho, nu, omega = s.split(neutral + c.aggressiveness * (self.previous - neutral))
+        return s.join(np.clip(rho, 0, 1), simplex_projection(nu), np.clip(omega, 0, 1))

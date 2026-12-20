@@ -1,12 +1,11 @@
 cff-version: 1.2.0
 message: "If you use Pandora, cite this software and identify the version used in your experiments."
-title: "Pandora: Personalized Adaptive Network-Driven Open RAN Orchestration with Federated Contracts"
+title: "Joint Operating Envelopes with Federated Prediction for Open RAN xApp Coordination"
 type: software
 authors:
   - family-names: Shin
     given-names: Wooseok
-version: 0.1.0
-date-released: 2026-09-21
+version: 0.2.0
 url: "https://github.com/wsshinskku/Pandora"
 repository-code: "https://github.com/wsshinskku/Pandora"
 license: MIT
@@ -14,5 +13,5 @@ keywords:
   - Open RAN
   - federated learning
   - xApp coordination
-  - contract learning
+  - operating envelopes
   - action projection

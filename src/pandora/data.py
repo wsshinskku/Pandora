@@ -20,8 +20,10 @@ class Episode:
         if self.split not in {"train", "calibration", "test"}:
             raise ValueError("Unknown episode split")
         arrays = [self.observations, self.proposals, self.projected, self.executed, self.kpis]
-        if any(x.ndim != 2 or len(x) != len(arrays[0]) or not np.isfinite(x).all() for x in arrays):
-            raise ValueError("Transition arrays must be finite matrices with equal row counts")
+        if any(x.ndim != 2 or len(x) != len(arrays[0]) for x in arrays):
+            raise ValueError("Transition arrays must be matrices with equal row counts")
+        if np.isinf(self.observations).any() or any(not np.isfinite(x).all() for x in arrays[1:]):
+            raise ValueError("Only observations may have missing values, represented by NaN")
         if len(self.kpis) == 0 or self.kpis.shape[1] != 5:
             raise ValueError(
                 "Expected nonempty KPI rows [throughput, delay, loss, violation, fairness]"
@@ -31,7 +33,7 @@ class Episode:
 
     @property
     def features(self):
-        # Applied, not proposed or projected actions, are supervised inputs (Eq. 21).
+        # Applied, not proposed or projected actions, are supervised inputs (Sec. IV-B).
         return np.concatenate([self.observations, self.executed], axis=1)
 
     def save(self, path):
